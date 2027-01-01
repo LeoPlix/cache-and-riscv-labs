@@ -1,0 +1,87 @@
+Use N = 8. Copy both whole-program counters at exit.
+Program               Forwarding     Instructions     Cycles
+baseline               off                79           159
+baseline               on                 79           111
+reordered              on                 79           103
+optimised              on                 55           67
+GCC -O0                on                198           300
+GCC -O2                on                 73            97
+GCC -O3                on                 73            97
+challenge              on                 55           67
+
+Q1. Forwarding experiment (1 mark):
+Only the Cycles counter changes, going down from 159 to 111 (48 cycles saved).
+Instrs. retired stays at 79 in both runs because the exact same instructions are 
+executed. Without forwarding, whenever an instruction needs a register written 
+by a previous one (RAW hazard), the pipeline has to stall until the value is 
+written back in the WB stage. This happens repeatedly in the loop, for instance 
+between mul and add, or between addi a2, a2, -1 and bne. Turning forwarding on 
+lets the processor pass those results directly from the EX/MEM and MEM/WB stages
+into the EX stage, removing most of those stalls. The only data stall left 
+inside the loop is the load-use hazard between lw t1, 0(a1) and mul t0, t0, t1, 
+since the value from memory is only ready after MEM.
+The extra cycles left above 79 come mainly from filling the 5-stage pipeline
+and from taken branches and jumps (control hazards: jal, bne, ret), where the
+processor has to discard (flush) instructions it already started reading.
+
+Q2. Reordering experiment (1 mark):
+We moved addi a2, a2, -1 from right before bne a2, zero, loop to sit between
+lw t1, 0(a1) and mul t0, t0, t1. This position is valid because addi a2, a2, -1
+only uses a2, and none of the instructions it jumped past (mul, add, addi a0,
+addi a1) read or write a2, so there are no RAW, WAR, or WAW dependencies
+between them. There are no branches in between either, so it still runs once
+per iteration and bne stays at the end checking the same updated value of a2.
+Instrs. retired stayed at 79 because the exact same instructions are executed.
+Cycles dropped from 111 to 103 (8 cycles saved), removing the 1-cycle load-use
+stall between lw t1 and mul in each of the 8 loop iterations. With the extra
+instruction in between, t1 is ready after MEM and gets forwarded straight to
+mul without stalling.
+
+Q3. Unroll factor and remainder (1 mark):
+We chose an unroll factor of 8. We tried 2, 4, 8 and 16, and for N = 8 we got 
+82, 72, 67 and 78 cycles, compared to 103 with reordered.s. Factor 16 is a bit 
+faster for N = 32 and 64 (168 and 306 cycles, against 178 and 326 with factor 8),
+but with N = 8 it never gets into the main loop and the code is much longer, so
+we kept 8. With N = 8, optimised.s retires 55 instructions in 67 cycles. It has
+fewer branches because the pointer updates and bne now happen only once every 8
+elements (3 branches for N = 8, 6 for N = 32 and 10 for N = 64).
+We need separate registers for q[i], k[i], q[i+1] and k[i+1] (t0 to t3), since we
+load two pairs before doing the multiplications. This way no mul uses a value
+loaded by the instruction right before it, so there are no load-use stalls inside
+the blocks. After both products are added to a3 (the sum), t0 to t3 can be used
+again for the next two elements. t4 keeps the address where the main loop stops.
+When N is not a multiple of 8, the main loop only does the full blocks of 8 and
+then we check bits 4, 2 and 1 of N to do the remaining elements. For example, 
+for N = 15 it does 8, then 4, 2 and 1, so each word is still read only once. The
+last single element still has one load-use stall. If N is a multiple of 8 we 
+jump straight to the end. We checked that the score is correct for every N from 
+0 to 64.
+
+Q4a. Explain the three GCC levels using your assembly and measurements (1 mark).
+Source consulted (link): https://gcc.gnu.org/onlinedocs/gcc/Optimize-Options.html
+-O0 disables optimisations to keep compilation fast and easy to debug. GCC creates
+a 48-byte stack frame (addi sp,sp,-48), saves ra, s0, the arguments and the local
+variables sum and i to memory, and reloads/stores them on every iteration. It also
+computes i*4 (slli a5,a5,2) twice per iteration, giving 198 instructions and 300
+cycles for N = 8.
+-O2 turns on most speed optimisations that do not trade off code size for speed.
+GCC removes the stack frame completely, keeps everything in registers, accumulates
+directly in a0, and replaces the loop counter with an end pointer (slli a2,a2,2;
+add a2,a0,a2). Inside .L3 it also puts addi a5,a5,4 and addi a1,a1,4 between
+lw a3,0(a1) and mul a4,a4,a3, avoiding the load-use stall. The loop has 7
+instructions per iteration, dropping the run to 73 instructions and 97 cycles.
+-O3 enables more aggressive optimisations such as automatic vectorisation and
+extra loop transformations. However, for this standalone kernel with an unknown
+runtime n and target rv32im (no vector extension), GCC 14.2.0 produced the exact
+same assembly as -O2, resulting in the same 73 instructions and 97 cycles.
+
+Q4b. Compare your experiment with its starting version and the fastest GCC run (1 mark).
+Starting file for challenge.s: optimised.s
+Instead of accumulating the sum in a3 and copying it to a0 with mv a0,a3 at the
+end, challenge.s moves the q pointer into t5 at the start (mv t5,a0) and
+accumulates directly in a0. Compared to optimised.s, it retired the exact same
+55 instructions in 67 cycles (no gain or loss), since moving mv from the end to
+the start did not cut any instructions or stalls. Compared to the fastest GCC
+versions (-O2 and -O3), challenge.s was 30 cycles faster (67 vs. 97 cycles) and
+retired 18 fewer instructions (55 vs. 73), because the unroll factor of 8 cuts
+most of the loop overhead and branches.
